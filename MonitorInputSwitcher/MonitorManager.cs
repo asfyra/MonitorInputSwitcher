@@ -15,6 +15,7 @@ internal sealed record MonitorDevice(string Key, string HardwareId, string Name,
 internal static class MonitorManager
 {
     private const byte VcpInputSource = 0x60;
+    private const byte VcpBrightness = 0x10;
 
     // A capabilities request takes 1-3 seconds per monitor, so keep the result.
     private static readonly ConcurrentDictionary<string, IReadOnlyList<uint>> CapsCache = new();
@@ -63,6 +64,51 @@ internal static class MonitorManager
         var ok = false;
         WithHandle(monitor, h => ok = Retry(() => SetVCPFeature(h, VcpInputSource, input) ? true : (bool?)null) ?? false);
         return ok;
+    }
+
+    /// <summary>Brightness in percent (0-100), or null when the monitor does not answer.</summary>
+    public static int? GetBrightness(MonitorDevice monitor)
+    {
+        int? percent = null;
+        WithHandle(monitor, h => percent = ReadBrightness(h)?.Percent);
+        return percent;
+    }
+
+    /// <summary>Sets brightness in percent. The monitor's own maximum (often 100) is respected.</summary>
+    public static bool SetBrightness(MonitorDevice monitor, int percent)
+    {
+        var ok = false;
+        WithHandle(monitor, h => ok = WriteBrightness(h, percent));
+        return ok;
+    }
+
+    /// <summary>Adds delta percent to the current brightness. Returns the new value, or null on failure.</summary>
+    public static int? ChangeBrightness(MonitorDevice monitor, int delta)
+    {
+        int? result = null;
+        WithHandle(monitor, h =>
+        {
+            if (ReadBrightness(h) is not { } now) return;
+            var target = Math.Clamp(now.Percent + delta, 0, 100);
+            if (WriteBrightness(h, target)) result = target;
+        });
+        return result;
+    }
+
+    private readonly record struct Brightness(uint Current, uint Max)
+    {
+        public int Percent => Max == 0 ? 0 : (int)Math.Round(Current * 100.0 / Max);
+    }
+
+    private static Brightness? ReadBrightness(IntPtr h) =>
+        Retry(() => GetVCPFeatureAndVCPFeatureReply(h, VcpBrightness, out _, out var current, out var max)
+            ? new Brightness(current, max) : (Brightness?)null);
+
+    private static bool WriteBrightness(IntPtr h, int percent)
+    {
+        var max = ReadBrightness(h)?.Max ?? 100;
+        var value = (uint)Math.Round(Math.Clamp(percent, 0, 100) * max / 100.0);
+        return Retry(() => SetVCPFeature(h, VcpBrightness, value) ? true : (bool?)null) ?? false;
     }
 
     /// <summary>Input values the monitor reports in its capabilities string. Empty when the monitor does not report them.</summary>

@@ -27,6 +27,9 @@ internal static class InputNames
         [0x1B] = "USB-C",
     };
 
+    public static string ShortName(uint value) =>
+        Names.TryGetValue(value, out var name) ? name : $"0x{value:X2}";
+
     public static string Describe(uint value) =>
         Names.TryGetValue(value, out var name) ? $"{name} (0x{value:X2})" : $"Input 0x{value:X2}";
 
