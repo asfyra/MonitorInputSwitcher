@@ -9,7 +9,6 @@ internal sealed class TrayApp : ApplicationContext
 {
     // DDC/CI calls to one monitor must not overlap; the monitor drops or mixes the replies.
     private static readonly SemaphoreSlim DdcGate = new(1, 1);
-    private const int DefaultBrightnessStep = 10;
 
     private readonly SynchronizationContext _ui;
     private readonly MessageWindow _window = new();
@@ -19,6 +18,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _displayChangeDelay = new() { Interval = 2500 };
     private AppSettings _settings;
     private List<MonitorState> _monitors = new();
+    private List<DisplayTarget> _targets = new();
     private bool _refreshing;
 
     // Menu items per monitor key, so a refresh can update the open menu without rebuilding it
@@ -50,7 +50,12 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Opening += (_, _) => { _sliderTouched = false; BuildMenu(); _ = RefreshAsync(); };
 
         _window.HotkeyPressed += OnHotkey;
-        _window.DisplayChanged += () => { _displayChangeDelay.Stop(); _displayChangeDelay.Start(); };
+        _window.DisplayChanged += () =>
+        {
+            _popup.OnDisplayChanged();
+            _displayChangeDelay.Stop();
+            _displayChangeDelay.Start();
+        };
         _displayChangeDelay.Tick += (_, _) => { _displayChangeDelay.Stop(); _ = RefreshAsync(); };
 
         RegisterHotkeys(showProblems: true);
@@ -82,17 +87,23 @@ internal sealed class TrayApp : ApplicationContext
         _refreshing = true;
         try
         {
-            var states = await WithDdc(() => MonitorManager.GetMonitors().Select(m =>
+            var (states, targets) = await WithDdc(() =>
             {
-                var inputs = MonitorManager.GetSupportedInputs(m);
-                var current = MonitorManager.GetInput(m);
-                var brightness = current.HasValue || inputs.Count > 0 ? MonitorManager.GetBrightness(m) : null;
-                return new MonitorState(m, inputs, current, brightness);
-            }).ToList());
+                var monitors = MonitorManager.GetMonitors().Select(m =>
+                {
+                    var inputs = MonitorManager.GetSupportedInputs(m);
+                    var current = MonitorManager.GetInput(m);
+                    var brightness = current.HasValue || inputs.Count > 0 ? MonitorManager.GetBrightness(m) : null;
+                    return new MonitorState(m, inputs, current, brightness);
+                }).ToList();
+                return (monitors, DisplayTopology.GetTargets());
+            });
 
             var sameMonitors = states.Select(s => (s.Device.Key, s.HasDdc, s.Brightness.HasValue))
-                .SequenceEqual(_monitors.Select(s => (s.Device.Key, s.HasDdc, s.Brightness.HasValue)));
+                    .SequenceEqual(_monitors.Select(s => (s.Device.Key, s.HasDdc, s.Brightness.HasValue)))
+                && targets.Select(t => (t.Key, t.Active)).SequenceEqual(_targets.Select(t => (t.Key, t.Active)));
             _monitors = states;
+            _targets = targets;
             SaveLearnedCapabilities();
             if (_menu.Visible)
             {
@@ -112,7 +123,7 @@ internal sealed class TrayApp : ApplicationContext
         var learned = MonitorManager.ExportCapabilities();
         if (learned.Count == _settings.KnownInputs.Count && learned.All(kv =>
                 _settings.KnownInputs.TryGetValue(kv.Key, out var v) && v.SequenceEqual(kv.Value))) return;
-        _settings.KnownInputs = learned;
+        _settings.KnownInputs = new Dictionary<string, List<uint>>(learned, StringComparer.OrdinalIgnoreCase);
         TrySave();
     }
 
@@ -125,12 +136,16 @@ internal sealed class TrayApp : ApplicationContext
         if (_monitors.Count == 0)
             _menu.Items.Add(new ToolStripMenuItem("Reading monitors…") { Enabled = false });
 
+        var activeCount = _targets.Count(t => t.Active);
         foreach (var state in _monitors)
         {
-            _menu.Items.Add(new ToolStripMenuItem(state.Device.Name) { Enabled = false, Font = new Font(_menu.Font, FontStyle.Bold) });
+            var target = _targets.FirstOrDefault(t => t.Key.Equals(state.Device.Key, StringComparison.OrdinalIgnoreCase));
+            _menu.Items.Add(Header(state.Device.Key, DisplayName(state.Device, target), target, activeCount));
             if (!state.HasDdc)
             {
-                _menu.Items.Add(new ToolStripMenuItem("    No DDC/CI (built-in screen, or DDC/CI is off in the monitor menu)") { Enabled = false });
+                _menu.Items.Add(new ToolStripMenuItem(target?.BuiltIn == true
+                    ? "    No input or brightness control (built-in screen)"
+                    : "    No DDC/CI (turn it on in the monitor's own menu)") { Enabled = false });
                 continue;
             }
 
@@ -139,7 +154,7 @@ internal sealed class TrayApp : ApplicationContext
             {
                 var item = new ToolStripMenuItem("    " + _settings.InputMenuName(state.Device.Key, input)) { Checked = state.Current == input };
                 var hotkey = _settings.Bindings.FirstOrDefault(b =>
-                    b.Action == HotkeyAction.SwitchInput && b.MonitorKey == state.Device.Key && b.Input == input)?.Hotkey;
+                    b.Action == HotkeyAction.SwitchInput && MonitorKeys.Same(b.MonitorKey, state.Device.Key) && b.Input == input)?.Hotkey;
                 if (hotkey != null) item.ShortcutKeyDisplayString = hotkey;
                 var device = state.Device;
                 item.Click += (_, _) => _ = RunAsync(new[] { new HotkeyBinding
@@ -163,7 +178,15 @@ internal sealed class TrayApp : ApplicationContext
             _menuRefs[state.Device.Key] = new MenuRefs(inputItems, slider, sliderLabel);
         }
 
+        // Plugged in but not in use: Windows has no desktop on it, so only "Connect" is possible.
+        foreach (var target in _targets.Where(t => !t.Active))
+        {
+            _menu.Items.Add(Header(target.Key, target.Name, target, activeCount));
+        }
+
         _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add("Identify displays", null, (_, _) => IdentifyOverlay.Show(_targets, _settings));
+        _menu.Items.Add("Display settings…", null, (_, _) => OpenWindowsDisplaySettings());
         _menu.Items.Add("Refresh monitors", null, (_, _) => { MonitorManager.ForgetCapabilities(); _ = RefreshAsync(); });
         _menu.Items.Add("Settings…", null, (_, _) => OpenSettings());
         _menu.Items.Add(new ToolStripMenuItem("Start with Windows", null, (_, _) => { Autostart.Enabled = !Autostart.Enabled; })
@@ -171,6 +194,56 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Exit", null, (_, _) => ExitThread());
         _menu.ResumeLayout();
+    }
+
+    /// <summary>EDID name when it has one; else the Windows name ("Built-in display" instead of "Generic PnP Monitor").</summary>
+    private static string DisplayName(MonitorDevice device, DisplayTarget? target) =>
+        target != null && (device.Name.StartsWith("Generic", StringComparison.OrdinalIgnoreCase) || target.BuiltIn)
+            ? target.Name : device.Name;
+
+    /// <summary>
+    /// "Left BenQ — BenQ SW271  (2)" with a power icon: green when the display is in use, gray when not.
+    /// A click on the line connects or disconnects the display (a menu item has no separate click area for its icon).
+    /// </summary>
+    private ToolStripMenuItem Header(string key, string model, DisplayTarget? target, int activeCount)
+    {
+        var name = _settings.DisplayNameFor(key, model);
+        var text = name == model ? model : $"{name} — {model}";
+        if (target?.WindowsNumber is { } number) text += $"   ({number})";
+        var bold = new Font(_menu.Font, FontStyle.Bold);
+        if (target == null) return new ToolStripMenuItem(text) { Enabled = false, Font = bold };
+
+        var item = new ToolStripMenuItem(text) { Font = bold, Image = StatusDots.For(target.Active) };
+        if (!target.Active) item.ForeColor = SystemColors.GrayText;
+        // Never offer to disconnect the last display in use: that would leave no desktop at all.
+        if (target.Active && activeCount <= 1)
+        {
+            item.ToolTipText = "In use. This is the only display in use, so it cannot be disconnected.";
+            return item;
+        }
+
+        var action = target.Active ? HotkeyAction.DisconnectDisplay : HotkeyAction.ConnectDisplay;
+        item.ToolTipText = target.Active ? "In use. Click to disconnect." : "Not in use. Click to connect (extend desktop).";
+        var hotkey = _settings.Bindings.FirstOrDefault(b =>
+            (b.Action == action || b.Action == HotkeyAction.ToggleDisplay) && MonitorKeys.Same(b.MonitorKey, target.Key))?.Hotkey;
+        if (hotkey != null) item.ShortcutKeyDisplayString = hotkey;
+        item.Click += (_, _) => _ = RunAsync(new[] { new HotkeyBinding
+        {
+            MonitorKey = target.Key, MonitorHardwareId = target.HardwareId, MonitorName = target.Name, Action = action,
+        } }, notifySuccess: true);
+        return item;
+    }
+
+    private void OpenWindowsDisplaySettings()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:display") { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            ShowPopup("Could not open display settings", ex.Message, ToolTipIcon.Error);
+        }
     }
 
     private TrackBar CreateBrightnessSlider(MonitorDevice device, int brightness, ToolStripMenuItem label)
@@ -232,56 +305,41 @@ internal sealed class TrayApp : ApplicationContext
         if (bindings.Count > 0) _ = RunAsync(bindings, notifySuccess: _settings.ShowNotifications);
     }
 
-    private sealed record ActionResult(HotkeyAction Action, string Text, bool Ok);
-
     private async Task RunAsync(IReadOnlyList<HotkeyBinding> bindings, bool notifySuccess)
     {
-        var settings = _settings;
-        var results = await WithDdc(() => bindings.Select(b => Execute(b, settings)).ToList());
+        if (bindings.Any(b => b.Action == HotkeyAction.OpenDisplaySettings)) OpenWindowsDisplaySettings();
+        var work = bindings.Where(b => b.Action != HotkeyAction.OpenDisplaySettings).ToList();
+        if (work.Count == 0) return;
 
-        var failed = results.Where(r => !r.Ok).ToList();
+        var settings = _settings;
+        var results = await WithDdc(() => ShortcutRunner.Run(work, settings));
+
+        var done = results.Where(r => r.Outcome == StepOutcome.Done).ToList();
+        var failed = results.Where(r => r.Outcome == StepOutcome.Failed).ToList();
         if (failed.Count > 0)
-            ShowPopup("Could not run the shortcut", string.Join("\n", failed.Select(r => r.Text)), ToolTipIcon.Warning);
+            // Show what worked too, so a partial success does not look like a total failure.
+            ShowPopup(done.Count > 0 ? "Shortcut partly done" : "Could not run the shortcut",
+                string.Join("\n", failed.Select(r => "✗ " + r.Text).Concat(done.Select(r => "✓ " + r.Text))), ToolTipIcon.Warning);
+        else if (done.Count == 0)
+            ShowPopup("Nothing to do", "No monitor for this shortcut is in use.\n" +
+                string.Join("\n", results.Select(r => r.Text)), ToolTipIcon.Warning);
         else if (notifySuccess)
-            ShowPopup(results.Any(r => r.Action == HotkeyAction.SwitchInput) ? "Input switched" : "Brightness",
-                string.Join("\n", results.Select(r => r.Text)), ToolTipIcon.Info);
+            ShowPopup(PopupTitle(done), string.Join("\n", done.Select(r => r.Text)), ToolTipIcon.Info,
+                done.Any(r => r.Action is HotkeyAction.ConnectDisplay or HotkeyAction.DisconnectDisplay or HotkeyAction.ToggleDisplay) ? 6000 : null);
 
         _ = RefreshAsync();
     }
 
-    private static ActionResult Execute(HotkeyBinding b, AppSettings settings)
-    {
-        var device = MonitorManager.Find(b.MonitorKey, b.MonitorHardwareId);
-        if (device == null) return new ActionResult(b.Action, $"{b.MonitorName}: monitor not found", false);
-
-        var step = b.Brightness > 0 ? b.Brightness : DefaultBrightnessStep;
-        switch (b.Action)
-        {
-            case HotkeyAction.SwitchInput:
-                var name = settings.InputDisplayName(b.MonitorKey, b.Input);
-                return MonitorManager.SetInput(device, b.Input)
-                    ? new ActionResult(b.Action, $"{device.Name} → {name}", true)
-                    : new ActionResult(b.Action, $"{device.Name} → {name}: the monitor did not accept the command", false);
-            case HotkeyAction.BrightnessUp:
-            case HotkeyAction.BrightnessDown:
-                var now = MonitorManager.ChangeBrightness(device, b.Action == HotkeyAction.BrightnessUp ? step : -step);
-                return now is { } v
-                    ? new ActionResult(b.Action, $"{device.Name}: brightness {v}%", true)
-                    : new ActionResult(b.Action, $"{device.Name}: could not change brightness", false);
-            case HotkeyAction.SetBrightness:
-                return MonitorManager.SetBrightness(device, b.Brightness)
-                    ? new ActionResult(b.Action, $"{device.Name}: brightness {b.Brightness}%", true)
-                    : new ActionResult(b.Action, $"{device.Name}: could not set brightness", false);
-            default:
-                return new ActionResult(b.Action, $"Unknown action {b.Action}", false);
-        }
-    }
+    private static string PopupTitle(IReadOnlyList<StepResult> results) =>
+        results.Any(r => r.Action == HotkeyAction.SwitchInput) ? "Input switched"
+        : results.Any(r => r.Action is HotkeyAction.ConnectDisplay or HotkeyAction.DisconnectDisplay or HotkeyAction.ToggleDisplay) ? "Display"
+        : "Brightness";
 
     private void OpenSettings()
     {
         // Registered hotkeys never reach the shortcut box, so release them while the user types.
         _window.SetHotkeys(Array.Empty<Hotkey>());
-        using var form = new SettingsForm(_settings, _monitors);
+        using var form = new SettingsForm(_settings, _monitors, _targets);
         if (form.ShowDialog() != DialogResult.OK)
         {
             RegisterHotkeys(showProblems: false);
@@ -289,6 +347,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         _settings.Bindings = form.Bindings;
         _settings.InputLabels = form.InputLabels;
+        _settings.DisplayLabels = form.DisplayLabels;
         _settings.ShowNotifications = form.ShowNotifications;
         TrySave();
         RegisterHotkeys(showProblems: true);
@@ -304,13 +363,13 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    private void ShowPopup(string title, string text, ToolTipIcon icon) =>
+    private void ShowPopup(string title, string text, ToolTipIcon icon, int? durationMs = null) =>
         _ui.Post(_ => _popup.ShowMessage(title, text, icon switch
         {
             ToolTipIcon.Error => PopupKind.Error,
             ToolTipIcon.Warning => PopupKind.Warning,
             _ => PopupKind.Info,
-        }), null);
+        }, durationMs), null);
 
     protected override void ExitThreadCore()
     {

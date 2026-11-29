@@ -45,7 +45,16 @@ internal sealed class PopupForm : Form
         Controls.Add(text);
         Controls.Add(_accent);
 
-        foreach (Control c in new Control[] { this, text, _title, _body, _accent }) c.Click += (_, _) => HideNow();
+        foreach (Control c in new Control[] { this, text, _title, _body, _accent })
+        {
+            c.Click += (_, _) => HideNow();
+            // Stay while the mouse is on the popup, so a long message can be read.
+            c.MouseEnter += (_, _) => { _hideTimer.Stop(); _fadeTimer.Stop(); Opacity = 1; };
+            c.MouseLeave += (_, _) =>
+            {
+                if (Visible && !Bounds.Contains(Cursor.Position)) RestartHideTimer();
+            };
+        }
         _hideTimer.Tick += (_, _) => { _hideTimer.Stop(); _fadeTimer.Start(); };
         _fadeTimer.Tick += (_, _) =>
         {
@@ -74,7 +83,8 @@ internal sealed class PopupForm : Form
         _ = DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
     }
 
-    public void ShowMessage(string title, string body, PopupKind kind)
+    /// <param name="durationMs">How long the message stays. Default: 2.5 s for info plus 0.8 s per extra line, 6 s for warnings and errors.</param>
+    public void ShowMessage(string title, string body, PopupKind kind, int? durationMs = null)
     {
         _fadeTimer.Stop();
         _hideTimer.Stop();
@@ -98,7 +108,27 @@ internal sealed class PopupForm : Form
         PlaceAboveTray();
         Refresh();
 
-        _hideTimer.Interval = kind == PopupKind.Info ? 2500 : 6000;
+        var extraLines = Math.Max(0, body.Split('\n').Length - 1);
+        _hideTimer.Interval = durationMs ?? (kind == PopupKind.Info ? 2500 + 800 * extraLines : 6000);
+        _hideTimer.Start();
+    }
+
+    /// <summary>
+    /// Connecting or disconnecting a display rebuilds the desktop, and the screens can stay dark for
+    /// 1-2 s. Move to the new working area and start the time again, so the message is still readable.
+    /// </summary>
+    public void OnDisplayChanged()
+    {
+        if (!Visible) return;
+        PlaceAboveTray();
+        RestartHideTimer();
+    }
+
+    private void RestartHideTimer()
+    {
+        _fadeTimer.Stop();
+        _hideTimer.Stop();
+        Opacity = 1;
         _hideTimer.Start();
     }
 
