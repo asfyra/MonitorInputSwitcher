@@ -38,7 +38,8 @@ Remove-Item $work -Recurse -Force
 $hashes = Get-ChildItem $OutDir -Filter *.exe | Sort-Object Name | ForEach-Object {
     "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
 }
-$hashes | Set-Content "$OutDir/SHA256SUMS.txt" -Encoding ascii
+# LF line endings: with CRLF, `sha256sum -c` on Linux/macOS reads "\r" as part of the file name.
+[IO.File]::WriteAllText((Join-Path (Resolve-Path $OutDir) "SHA256SUMS.txt"), ($hashes -join "`n") + "`n", [Text.Encoding]::ASCII)
 
 # Notes list every commit since the last release tag, newest first, with its full message.
 $previousTag = git -C $root describe --tags --abbrev=0 --match "v*" HEAD 2>$null
